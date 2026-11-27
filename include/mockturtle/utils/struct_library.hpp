@@ -201,8 +201,8 @@ public:
   /*! \brief Construct the structural library.
    *
    * Generates the patterns for structural matching.
-   * Variable `min_vars` defines the minimum number of
-   * gate inputs considered for the library creation.
+   * Only gates whose function depends on at least `min_vars` inputs
+   * are returned as matches. Smaller patterns are still indexed.
    * 0 < min_vars < UINT32_MAX
    */
   void construct( uint32_t min_vars = 2u )
@@ -263,7 +263,8 @@ public:
 
   /*! \brief Returns the number of large gates.
    *
-   * Number of gates with more than 6 inputs.
+   * Counts decomposable gates whose function depends on more than 6
+   * inputs, independently of the threshold passed to `construct`.
    */
   const uint32_t get_num_large_gates() const
   {
@@ -312,17 +313,21 @@ private:
     {
       composed_gate<NInputs> const& gate = _supergates[ind];
 
-      if ( gate.num_vars < 2 || skip_gates[ind] )
+      if ( skip_gates[ind] )
         continue;
 
       /* Decompose only the functional support, keeping the original pin mapping. */
       auto function = gate.function;
       auto const pin_support = kitty::min_base_inplace( function );
       auto const num_vars = static_cast<uint32_t>( pin_support.size() );
+      if ( num_vars < gate.num_vars )
+      {
+        std::cerr << "[i] WARNING: gate " << gate.root->name << " has unused inputs (functional support "
+                  << num_vars << " of " << gate.num_vars << " pins)\n";
+        function = kitty::shrink_to( function, num_vars );
+      }
       if ( num_vars < 2 )
         continue;
-      if ( num_vars < gate.num_vars )
-        function = kitty::shrink_to( function, num_vars );
 
       /* DSD decomposition */
       rule rule = {};
@@ -340,7 +345,7 @@ private:
       if ( gate_disjoint )
         continue;
       
-      if ( gate.num_vars > 6 )
+      if ( num_vars > 6 )
       {
         ++num_large_gates;
       }
@@ -380,7 +385,7 @@ private:
         auto index_rule = do_indexing_rule( elem, elem[elem.size() - 1], max_label, gate_pol, perm, shift );
 
         /* skip gate creation for small gates (<`min_vars` inputs) */
-        if ( gate.num_vars < min_vars )
+        if ( num_vars < min_vars )
           continue;
 
         /* Restore physical pins; polarity remains in pattern input order. */

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -363,16 +364,24 @@ TEST_CASE( "Struct library creation with unused inputs", "[struct_library]" )
   }
 
   struct_library<3> larger_lib( gates );
-  larger_lib.construct( 3 );
+  std::ostringstream warnings;
+  auto* old_err = std::cerr.rdbuf( warnings.rdbuf() );
+  CHECK_NOTHROW( larger_lib.construct( 3 ) );
+  std::cerr.rdbuf( old_err );
+
+  auto const messages = warnings.str();
+  CHECK( std::count( messages.begin(), messages.end(), '\n' ) == 3 );
+  CHECK( messages.find( "unused inputs" ) != std::string::npos );
+  CHECK( messages.find( "2 of 3 pins" ) != std::string::npos );
+  CHECK( messages.find( "unused_first" ) != std::string::npos );
+  CHECK( messages.find( "unused_middle" ) != std::string::npos );
+  CHECK( messages.find( "unused_last" ) != std::string::npos );
+  CHECK( messages.find( "full_support" ) == std::string::npos );
+
+  /* The two-input pattern is still indexed for use in larger rules. */
   auto const larger_pattern = larger_lib.get_pattern_id( 2, 2 );
   REQUIRE( larger_pattern != UINT32_MAX );
-  auto const* larger_matches = larger_lib.get_supergates_pattern( larger_pattern, false );
-  REQUIRE( larger_matches != nullptr );
-  REQUIRE( larger_matches->size() == 3 );
-  for ( auto const& match : *larger_matches )
-  {
-    CHECK( match.root->num_vars == 3 );
-  }
+  CHECK( larger_lib.get_supergates_pattern( larger_pattern, false ) == nullptr );
 }
 
 TEST_CASE( "Struct library matches a multi-level pattern with unused inputs", "[struct_library]" )
@@ -467,9 +476,9 @@ TEST_CASE( "Struct library compacts large functions with unused inputs", "[struc
     std::vector<uint8_t> const support = small ? std::vector<uint8_t>{ 0, 6 } : std::vector<uint8_t>{ 0, 1, 2, 3, 5, 6, 7 };
 
     struct_library<9> lib( gates );
-    lib.construct( 7 );
+    lib.construct( small ? 2 : 7 );
     REQUIRE( !lib.get_struct_library().empty() );
-    CHECK( lib.get_num_large_gates() == 1 );
+    CHECK( lib.get_num_large_gates() == ( small ? 0u : 1u ) );
     for ( auto const& [label, matches] : lib.get_struct_library() )
     {
       REQUIRE( matches.size() == 1 );
@@ -491,5 +500,10 @@ TEST_CASE( "Struct library compacts large functions with unused inputs", "[struc
         CHECK( kitty::get_bit( gates[0].function, assignment ) == ( value ^ ( label & 1 ) ) );
       }
     }
+
+    struct_library<9> above_support( gates );
+    above_support.construct( small ? 7 : 8 );
+    CHECK( above_support.get_struct_library().empty() );
+    CHECK( above_support.get_num_large_gates() == ( small ? 0u : 1u ) );
   }
 }
