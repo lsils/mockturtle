@@ -34,10 +34,18 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <iterator>
 #include <numeric>
+#include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <kitty/constructors.hpp>
@@ -193,8 +201,8 @@ public:
   /*! \brief Construct the structural library.
    *
    * Generates the patterns for structural matching.
-   * Variable `min_vars` defines the minimum number of
-   * gate inputs considered for the library creation.
+   * Only gates whose function depends on at least `min_vars` inputs
+   * are returned as matches. Smaller patterns are still indexed.
    * 0 < min_vars < UINT32_MAX
    */
   void construct( uint32_t min_vars = 2u )
@@ -255,7 +263,8 @@ public:
 
   /*! \brief Returns the number of large gates.
    *
-   * Number of gates with more than 6 inputs.
+   * Counts decomposable gates whose function depends on more than 6
+   * inputs, independently of the threshold passed to `construct`.
    */
   const uint32_t get_num_large_gates() const
   {
@@ -304,18 +313,31 @@ private:
     {
       composed_gate<NInputs> const& gate = _supergates[ind];
 
-      if ( gate.num_vars < 2 || skip_gates[ind] )
+      if ( skip_gates[ind] )
+        continue;
+
+      /* Decompose only the functional support, keeping the original pin mapping. */
+      auto function = gate.function;
+      auto const pin_support = kitty::min_base_inplace( function );
+      auto const num_vars = static_cast<uint32_t>( pin_support.size() );
+      if ( num_vars < gate.num_vars )
+      {
+        std::cerr << "[i] WARNING: gate " << gate.root->name << " has unused inputs (functional support "
+                  << num_vars << " of " << gate.num_vars << " pins)\n";
+        function = kitty::shrink_to( function, num_vars );
+      }
+      if ( num_vars < 2 )
         continue;
 
       /* DSD decomposition */
       rule rule = {};
       std::vector<uint32_t> support = {};
-      for ( uint32_t i = 0; i < gate.num_vars; i++ )
+      for ( uint32_t i = 0; i < num_vars; i++ )
       {
         rule.push_back( { node_type::pi_, i, {} } );
         support.push_back( i );
       }
-      auto cpy = gate.function;
+      auto cpy = function;
       gate_disjoint = false;
       compute_dsd( cpy, support, rule );
 
@@ -323,12 +345,13 @@ private:
       if ( gate_disjoint )
         continue;
       
-      if ( gate.num_vars > 6 )
+      if ( num_vars > 6 )
       {
         ++num_large_gates;
       }
 
-      _dsd_map.insert( { gate.function, rule } );
+      /* Cache rules in compact coordinates, independently of physical pins. */
+      _dsd_map.insert( { std::move( function ), rule } );
       if ( _ps.verbose )
       {
         std::cout << "Dsd:\n";
@@ -358,21 +381,27 @@ private:
       {
         gate_pol = 0;
         shift = 0;
-        std::vector<uint8_t> perm( gate.num_vars );
+        std::vector<uint8_t> perm( num_vars );
         auto index_rule = do_indexing_rule( elem, elem[elem.size() - 1], max_label, gate_pol, perm, shift );
 
         /* skip gate creation for small gates (<`min_vars` inputs) */
-        if ( gate.num_vars < min_vars )
+        if ( num_vars < min_vars )
           continue;
+
+        /* Restore physical pins; polarity remains in pattern input order. */
+        for ( auto& p : perm )
+        {
+          p = pin_support[p];
+        }
 
         supergate<NInputs> sg = { &gate,
                                   static_cast<float>( gate.area ),
-                                  gate.tdelay,
+                                  {},
                                   perm,
                                   gate_pol };
 
         /* permute pin-to-pin delays */
-        for ( uint32_t i = 0; i < gate.num_vars; ++i )
+        for ( uint32_t i = 0; i < num_vars; ++i )
         {
           sg.tdelay[i] = gate.tdelay[perm[i]];
         }
@@ -387,7 +416,7 @@ private:
           if ( s1.root->num_vars < s2.root->num_vars )
             return true;
           if ( s1.root->num_vars > s2.root->num_vars )
-            return true;
+            return false;
           return s1.root->id < s2.root->id;
         } );
 
