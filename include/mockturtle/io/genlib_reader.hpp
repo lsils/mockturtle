@@ -35,7 +35,10 @@
 
 #include "../traits.hpp"
 
-#include <fmt/format.h>
+#include <algorithm>
+#include <iostream>
+#include <utility>
+
 #include <kitty/constructors.hpp>
 #include <kitty/dynamic_truth_table.hpp>
 #include <lorina/genlib.hpp>
@@ -76,6 +79,13 @@ struct gate
 
 /*! \brief lorina callbacks for GENLIB files.
  *
+ * Use the input order of the first gate with the same name in the supplied
+ * vector. Compare all declared pins, including unused ones. `PIN *` infers
+ * names from the expression. Literal constants have no input pins.
+ * If the names do not match one-to-one, warn and keep the new output's
+ * local order. Exclude such cells before building a multi-output library,
+ * since gates are still grouped by name.
+ *
    \verbatim embed:rst
 
    Example
@@ -96,7 +106,6 @@ public:
   virtual void on_gate( std::string const& name, std::string const& expression, double area, std::vector<lorina::pin_spec> const& ps, std::string const& output_pin ) const override
   {
     std::vector<pin> pp;
-    std::vector<std::string> pin_names;
 
     if ( ps.size() == 1 && ps[0].name == "*" )
     {
@@ -118,13 +127,12 @@ public:
       }
       for ( auto const& pin_name : tokens )
       {
-        if ( std::find( pin_names.begin(), pin_names.end(), pin_name ) == pin_names.end() )
+        if ( std::none_of( pp.begin(), pp.end(), [&]( auto const& p ) { return p.name == pin_name; } ) )
         {
           pp.emplace_back( pin{ pin_name,
                                 phase_type( static_cast<uint8_t>( ps[0].phase ) ),
                                 ps[0].input_load, ps[0].max_load,
                                 ps[0].rise_block_delay, ps[0].rise_fanout_delay, ps[0].fall_block_delay, ps[0].fall_fanout_delay } );
-          pin_names.push_back( pin_name );
         }
       }
     }
@@ -136,7 +144,6 @@ public:
                               phase_type( static_cast<uint8_t>( p.phase ) ),
                               p.input_load, p.max_load,
                               p.rise_block_delay, p.rise_fanout_delay, p.fall_block_delay, p.fall_fanout_delay } );
-        pin_names.push_back( p.name );
       }
     }
 
@@ -153,8 +160,16 @@ public:
     if ( formula == "0" || formula == "1" )
     {
       pp.clear();
-      pin_names.clear();
     }
+
+    /* The caller may change the gate vector between callbacks. */
+    auto const first = std::find_if( gates.begin(), gates.end(), [&]( auto const& g ) { return g.name == name; } );
+    bool const compatible = first == gates.end() || align_pins( first->pins, pp );
+
+    std::vector<std::string> pin_names;
+    pin_names.reserve( pp.size() );
+    for ( auto const& p : pp )
+      pin_names.push_back( p.name );
 
     uint32_t num_vars = pin_names.size();
 
@@ -166,12 +181,40 @@ public:
       return;
     }
 
+    if ( !compatible )
+    {
+      std::cerr << "[w] Do not map outputs '" << first->output_name << "' and '" << output_pin << "' of GENLIB cell '" << name
+                << "' together. Resolve duplicate or mismatched inputs before building a multi-output library.\n";
+    }
+
     gates.emplace_back( gate{ static_cast<unsigned int>( gates.size() ), name,
-                              expression, num_vars, tt, area, pp, output_pin } );
+                              expression, num_vars, std::move( tt ), area, std::move( pp ), output_pin } );
   }
 
 protected:
   std::vector<gate>& gates;
+
+private:
+  static bool align_pins( std::vector<pin> const& reference, std::vector<pin>& pins )
+  {
+    if ( reference.size() != pins.size() )
+      return false;
+
+    /* Commit the permutation only if each name selects a distinct arc. */
+    std::vector<pin> ordered;
+    ordered.reserve( pins.size() );
+    for ( auto const& input : reference )
+    {
+      auto const same_name = [&]( pin const& p ) { return p.name == input.name; };
+      auto const it = std::find_if( pins.begin(), pins.end(), same_name );
+      if ( it == pins.end() || std::any_of( ordered.begin(), ordered.end(), same_name ) )
+        return false;
+      ordered.push_back( *it );
+    }
+
+    pins = std::move( ordered );
+    return true;
+  }
 }; /* genlib_reader */
 
 } /* namespace mockturtle */
