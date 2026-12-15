@@ -1,6 +1,9 @@
 #include <catch.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <sstream>
 #include <vector>
 
 #include <lorina/genlib.hpp>
@@ -344,6 +347,91 @@ TEST_CASE( "Emap on ripple carry adder with multi-output cells", "[emap]" )
   CHECK( st.delay > 17.3f - eps );
   CHECK( st.delay < 17.3f + eps );
   CHECK( st.multioutput_gates == 8 );
+}
+
+TEST_CASE( "Emap binds both GENLIB outputs to the same named inputs and timing arcs", "[emap][genlib_reader]" )
+{
+  std::istringstream in( R"(GATE inv 1 O=!a; PIN * INV 1 9 0.1 0 0.1 0
+GATE buf 1 O=a; PIN * NONINV 1 9 0.1 0 0.1 0
+GATE maj 10 O=a*b+a*c+b*c; PIN * NONINV 1 9 0.1 0 0.1 0
+GATE mask 10 O=a*(b^c); PIN * UNKNOWN 1 9 0.1 0 0.1 0
+GATE duo 1 C=a*b+a*c+b*c; PIN * NONINV 1 9 0.1 0 0.2 0
+GATE duo 1 Y=a*(b^c);
+PIN b UNKNOWN 1 9 0.4 0 0.25 0
+PIN c UNKNOWN 1 9 0.3 0 0.35 0
+PIN a NONINV 1 9 0.85 0 1.2 0
+)" );
+  std::vector<gate> gates;
+  REQUIRE( lorina::read_genlib( in, genlib_reader( gates ) ) == lorina::return_code::success );
+  tech_library<3> lib( gates );
+
+  klut_network ntk;
+  auto const a = ntk.create_pi(), b = ntk.create_pi(), c = ntk.create_pi();
+  kitty::dynamic_truth_table mask( 3 );
+  kitty::create_from_hex_string( mask, "28" ); // a * (b ^ c)
+  ntk.create_po( ntk.create_maj( a, b, c ) );
+  ntk.create_po( ntk.create_node( { a, b, c }, mask ) );
+
+  emap_params ps;
+  ps.map_multioutput = true;
+  ps.area_oriented_mapping = true;
+  ps.required_time = 3.0;
+  ps.arrival_times = { 0.6, 0.1, 0.0 };
+  emap_stats st;
+  auto const mapped = emap( ntk, lib, ps, &st );
+  REQUIRE_FALSE( st.mapping_error );
+  REQUIRE( mapped.num_pos() == 2u );
+  REQUIRE( mapped.num_gates() == 1u );
+  REQUIRE( st.multioutput_gates == 1u );
+  auto const carry = mapped.po_at( 0 ), masked = mapped.po_at( 1 );
+  auto const n = mapped.get_node( carry );
+  REQUIRE( mapped.get_node( masked ) == n );
+  REQUIRE_FALSE( mapped.is_complemented( carry ) );
+  REQUIRE_FALSE( mapped.is_complemented( masked ) );
+  REQUIRE( mapped.has_cell( n ) );
+  auto const& cell = mapped.get_cell( n );
+  REQUIRE( cell.name == "duo" );
+  REQUIRE( cell.gates.size() == 2u );
+  REQUIRE( mapped.num_outputs( n ) == 2u );
+  auto const cp = mapped.get_output_pin( carry ), yp = mapped.get_output_pin( masked );
+  REQUIRE( cell.gates.at( cp ).output_name == "C" );
+  REQUIRE( cell.gates.at( yp ).output_name == "Y" );
+  CHECK( mapped.node_function_pin( n, cp )._bits[0] == 0xe8u );
+  CHECK( mapped.node_function_pin( n, yp ) == mask );
+
+  /* Evaluate the actual wires for all eight PI assignments in physical a,b,c order. */
+  std::vector<unsigned> pi_index( mapped.size() );
+  mapped.foreach_pi( [&]( auto pi, auto i ) { pi_index[pi] = i; } );
+  std::array<char const*, 3> const names{ "a", "b", "c" };
+  std::array<unsigned, 3> const words{ 0xaa, 0xcc, 0xf0 };
+  std::array<unsigned, 3> ports{};
+  std::array<double, 2> arrivals{};
+  std::array<double, 3> const rise{ 0.85, 0.4, 0.3 }, fall{ 1.2, 0.25, 0.35 };
+  REQUIRE( mapped.fanin_size( n ) == 3u );
+  mapped.foreach_fanin( n, [&]( auto f, auto i ) {
+    REQUIRE( mapped.is_pi( mapped.get_node( f ) ) );
+    REQUIRE_FALSE( mapped.is_complemented( f ) );
+    auto const index = pi_index[mapped.get_node( f )];
+    ports[i] = words.at( index );
+    auto const& name = cell.gates.front().pins.at( i ).name;
+    REQUIRE( name == names[i] );
+    for ( auto p : { cp, yp } )
+    {
+      auto const& pins = cell.gates[p].pins;
+      CHECK( pins.at( i ).name == name );
+      auto const arc = std::find_if( pins.begin(), pins.end(), [&]( auto const& pin ) { return pin.name == name; } );
+      REQUIRE( arc != pins.end() );
+      CHECK( arc->rise_block_delay == ( p == cp ? 0.1 : rise[i] ) );
+      CHECK( arc->fall_block_delay == ( p == cp ? 0.2 : fall[i] ) );
+      arrivals[p] = std::max( arrivals[p], ps.arrival_times[index] + std::max( arc->rise_block_delay, arc->fall_block_delay ) );
+    }
+  } );
+  auto const [x, y, z] = ports;
+  CHECK( ( ( x & y ) | ( x & z ) | ( y & z ) ) == 0xe8u );
+  CHECK( ( x & ( y ^ z ) ) == 0x28u );
+  CHECK( arrivals[cp] == Approx( 0.8 ) );
+  CHECK( arrivals[yp] == Approx( 1.8 ) );
+  CHECK( st.delay == Approx( std::max( arrivals[cp], arrivals[yp] ) ) );
 }
 
 TEST_CASE( "Emap on multiplier with multi-output gates", "[emap]" )
