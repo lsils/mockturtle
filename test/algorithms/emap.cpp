@@ -6,12 +6,15 @@
 #include <lorina/genlib.hpp>
 #include <lorina/super.hpp>
 #include <mockturtle/algorithms/emap.hpp>
+#include <mockturtle/algorithms/experimental/decompose_multioutput.hpp>
+#include <mockturtle/algorithms/simulation.hpp>
 #include <mockturtle/generators/arithmetic.hpp>
 #include <mockturtle/io/genlib_reader.hpp>
 #include <mockturtle/io/super_reader.hpp>
 #include <mockturtle/networks/aig.hpp>
 #include <mockturtle/networks/block.hpp>
 #include <mockturtle/networks/klut.hpp>
+#include <mockturtle/networks/xag.hpp>
 #include <mockturtle/utils/tech_library.hpp>
 #include <mockturtle/views/binding_view.hpp>
 #include <mockturtle/views/cell_view.hpp>
@@ -258,6 +261,133 @@ TEST_CASE( "Emap on full adder 2 with cells", "[emap]" )
   CHECK( st.area < 8.0f + eps );
   CHECK( st.delay > 3.0f - eps );
   CHECK( st.delay < 3.0f + eps );
+}
+
+/* Check the selected output pin and the complete physical cell, including unused pins. */
+static void check_output_cell( cell_view<block_network> const& mapped, uint32_t po, std::string const& name, uint32_t pin )
+{
+  CAPTURE( po );
+  auto const f = mapped.po_at( po );
+  auto const n = mapped.get_node( f );
+  REQUIRE( mapped.has_cell( n ) );
+  auto const& cell = mapped.get_cell( n );
+  CHECK( cell.name == name );
+  CHECK( mapped.get_output_pin( f ) == pin );
+  REQUIRE( mapped.num_outputs( n ) == cell.gates.size() );
+  for ( auto i = 0u; i < cell.gates.size(); ++i )
+    CHECK( mapped.node_function_pin( n, i ) == cell.gates[i].function );
+}
+
+TEST_CASE( "Emap retains the half-adder sum when an AND3 absorbs the carry", "[emap]" )
+{
+  std::string const library = "GATE INV 0.4 Y=!a; PIN * UNKNOWN 1 999 0.25 0 0.25 0\n"
+                              "GATE BUF 0.4 Y=a; PIN * UNKNOWN 1 999 0.25 0 0.25 0\n"
+                              "GATE AND2 2 Y=a*b; PIN * UNKNOWN 1 999 1 0 1 0\n"
+                              "GATE XOR 2 Y=a^b; PIN * UNKNOWN 1 999 1 0 1 0\n"
+                              "GATE AND3 1 Y=a*b*c; PIN * UNKNOWN 1 999 1 0 1 0\n";
+  std::string const carry_row = "GATE HA 1 C=a*b; PIN * UNKNOWN 1 999 1 0 1 0\n";
+  std::string const sum_row = "GATE HA 1 S=a^b; PIN * UNKNOWN 1 999 1 0 1 0\n";
+
+  xag_network xag;
+  auto const a = xag.create_pi();
+  auto const b = xag.create_pi();
+  auto const d = xag.create_pi();
+  auto const carry = xag.create_and( a, b );
+  auto const sum = xag.create_xor( a, b );
+  xag.create_po( sum );
+  xag.create_po( xag.create_and( carry, d ) );
+
+  emap_params ps;
+  ps.map_multioutput = true;
+  ps.area_flow_rounds = 1;
+  ps.ela_rounds = 0;
+
+  for ( auto const sum_pin : { 1u, 0u } )
+  {
+    CAPTURE( sum_pin );
+    std::istringstream in( library + ( sum_pin == 1 ? carry_row + sum_row : sum_row + carry_row ) );
+    std::vector<gate> gates;
+    REQUIRE( lorina::read_genlib( in, genlib_reader( gates ) ) == lorina::return_code::success );
+    tech_library<3> lib( gates );
+
+    emap_stats st;
+    auto const klut = emap_klut( xag, lib, ps, &st );
+    REQUIRE_FALSE( st.mapping_error );
+    REQUIRE( klut.num_pos() == 2u );
+    auto const driver = klut.get_node( klut.po_at( 0 ) );
+    REQUIRE( klut.has_binding( driver ) );
+    CHECK( klut.get_binding( driver ).name == "HA" );
+    CHECK( klut.get_binding( driver ).output_name == "S" );
+    CHECK( st.multioutput_gates == 1u );
+    CHECK( st.area == Approx( 2.0 ) );
+
+    auto const mapped = emap( xag, lib, ps, &st );
+    REQUIRE_FALSE( st.mapping_error );
+    REQUIRE( mapped.num_pos() == 2u );
+    CHECK( st.multioutput_gates == 1u );
+    CHECK( st.area == Approx( 2.0 ) );
+    CHECK( mapped.compute_area() == Approx( 2.0 ) );
+    auto const tt = simulate<kitty::static_truth_table<3>>( decompose_multioutput<block_network, klut_network>( mapped ) );
+    CHECK( tt[0]._bits == 0x66 );
+    CHECK( tt[1]._bits == 0x80 );
+    CHECK( simulate<kitty::static_truth_table<3>>( klut ) == tt );
+    check_output_cell( mapped, 0, "HA", sum_pin );
+    check_output_cell( mapped, 1, "AND3", 0 );
+  }
+}
+
+TEST_CASE( "Emap keeps an independently rematched half-adder carry", "[emap]" )
+{
+  std::istringstream in( "GATE inv 2 O=!a; PIN * INV 1 999 8 0 8 0\n"
+                         "GATE buf 1 O=a; PIN * NONINV 1 999 1 0 1 0\n"
+                         "GATE and2 6 O=a*b; PIN * NONINV 1 999 1 0 1 0\n"
+                         "GATE xor2 6 O=a^b; PIN * UNKNOWN 1 999 1 0 1 0\n"
+                         "GATE andor 5 O=a*(b+c); PIN * NONINV 1 999 2 0 2 0\n"
+                         "GATE maj3 5 O=a*b+b*c+a*c; PIN * NONINV 1 999 1 0 1 0\n"
+                         "GATE xor3 6 O=a^b^c; PIN * UNKNOWN 1 999 1 0 1 0\n"
+                         "GATE HA 3 C=a*b; PIN * NONINV 1 999 1 0 1 0\n"
+                         "GATE HA 3 S=a^b; PIN * UNKNOWN 1 999 1 0 1 0\n"
+                         "GATE FA 4 C=a*b+b*c+a*c; PIN * NONINV 1 999 3 0 3 0\n"
+                         "GATE FA 4 S=a^b^c; PIN * UNKNOWN 1 999 1 0 1 0\n" );
+  std::vector<gate> gates;
+  REQUIRE( lorina::read_genlib( in, genlib_reader( gates ) ) == lorina::return_code::success );
+  tech_library<3> lib( gates );
+
+  xag_network xag;
+  auto const a = xag.create_pi();
+  auto const b = xag.create_pi();
+  auto const c = xag.create_pi();
+  auto const maj = xag.create_maj( a, b, c );
+  auto const carry = xag.create_and( maj, a );
+  auto const sum = xag.create_xor( maj, a );
+  /* Build parity through the carry so the FA match causes the carry to be rematched. */
+  auto const all = xag.create_and( carry, xag.create_and( b, c ) );
+  auto const one = xag.create_and( !maj, xag.create_or( a, xag.create_or( b, c ) ) );
+  xag.create_po( xag.create_or( all, one ) );
+  xag.create_po( carry );
+  xag.create_po( sum );
+
+  emap_params ps;
+  ps.map_multioutput = true;
+  ps.use_match_alternatives = false;
+  ps.required_times = { 1, 2, 6 };
+  ps.area_flow_rounds = 1;
+  ps.ela_rounds = 0;
+  emap_stats st;
+  auto const mapped = emap( xag, lib, ps, &st );
+  REQUIRE_FALSE( st.mapping_error );
+  REQUIRE( mapped.num_pos() == 3u );
+  CHECK( st.multioutput_gates == 2u );
+  CHECK( st.area == Approx( 12.0 ) );
+  CHECK( mapped.compute_area() == Approx( 12.0 ) );
+  auto const tt = simulate<kitty::static_truth_table<3>>( decompose_multioutput<block_network, klut_network>( mapped ) );
+  CHECK( tt[0]._bits == 0x96 );
+  CHECK( tt[1]._bits == 0xa8 );
+  CHECK( tt[2]._bits == 0x42 );
+
+  check_output_cell( mapped, 0, "FA", 1 );
+  check_output_cell( mapped, 1, "andor", 0 );
+  check_output_cell( mapped, 2, "HA", 1 );
 }
 
 TEST_CASE( "Emap on ripple carry adder with multi-output gates", "[emap]" )
