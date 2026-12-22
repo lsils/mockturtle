@@ -292,10 +292,25 @@ TEST_CASE( "Emap retains the half-adder sum when an AND3 absorbs the carry", "[e
   auto const a = xag.create_pi();
   auto const b = xag.create_pi();
   auto const d = xag.create_pi();
-  auto const carry = xag.create_and( a, b );
-  auto const sum = xag.create_xor( a, b );
+  auto const sum_first = GENERATE( false, true );
+  CAPTURE( sum_first );
+  xag_network::signal carry, sum;
+  if ( sum_first )
+  {
+    sum = xag.create_xor( a, b );
+    carry = xag.create_and( a, b );
+  }
+  else
+  {
+    carry = xag.create_and( a, b );
+    sum = xag.create_xor( a, b );
+  }
   xag.create_po( sum );
   xag.create_po( xag.create_and( carry, d ) );
+  /* Also check the lower-index sum through an inverter. */
+  if ( sum_first )
+    xag.create_po( !sum );
+  auto const expected_area = sum_first ? 2.4 : 2.0;
 
   emap_params ps;
   ps.map_multioutput = true;
@@ -313,26 +328,31 @@ TEST_CASE( "Emap retains the half-adder sum when an AND3 absorbs the carry", "[e
     emap_stats st;
     auto const klut = emap_klut( xag, lib, ps, &st );
     REQUIRE_FALSE( st.mapping_error );
-    REQUIRE( klut.num_pos() == 2u );
+    REQUIRE( klut.num_pos() == xag.num_pos() );
     auto const driver = klut.get_node( klut.po_at( 0 ) );
     REQUIRE( klut.has_binding( driver ) );
     CHECK( klut.get_binding( driver ).name == "HA" );
     CHECK( klut.get_binding( driver ).output_name == "S" );
     CHECK( st.multioutput_gates == 1u );
-    CHECK( st.area == Approx( 2.0 ) );
+    CHECK( st.area == Approx( expected_area ) );
 
     auto const mapped = emap( xag, lib, ps, &st );
     REQUIRE_FALSE( st.mapping_error );
-    REQUIRE( mapped.num_pos() == 2u );
+    REQUIRE( mapped.num_pos() == xag.num_pos() );
     CHECK( st.multioutput_gates == 1u );
-    CHECK( st.area == Approx( 2.0 ) );
-    CHECK( mapped.compute_area() == Approx( 2.0 ) );
+    CHECK( st.area == Approx( expected_area ) );
+    CHECK( mapped.compute_area() == Approx( expected_area ) );
     auto const tt = simulate<kitty::static_truth_table<3>>( decompose_multioutput<block_network, klut_network>( mapped ) );
     CHECK( tt[0]._bits == 0x66 );
     CHECK( tt[1]._bits == 0x80 );
     CHECK( simulate<kitty::static_truth_table<3>>( klut ) == tt );
     check_output_cell( mapped, 0, "HA", sum_pin );
     check_output_cell( mapped, 1, "AND3", 0 );
+    if ( sum_first )
+    {
+      CHECK( tt[2]._bits == 0x99 );
+      check_output_cell( mapped, 2, "INV", 0 );
+    }
   }
 }
 

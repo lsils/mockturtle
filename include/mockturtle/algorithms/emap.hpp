@@ -4280,13 +4280,8 @@ private:
       /* add the optional other match if used */
       if ( !node_data.same_match && node_data.map_refs[phase] > 0 )
       {
+        assert( !ps.map_multioutput || !node_data.multioutput_match[phase] );
         create_lut_for_gate( res, old2new, index, phase );
-
-        /* count multioutput gates */
-        if ( ps.map_multioutput && node_data.multioutput_match[phase] && is_first_multioutput( index ) )
-        {
-          ++multioutput_count;
-        }
       }
 
       st.multioutput_gates = multioutput_count;
