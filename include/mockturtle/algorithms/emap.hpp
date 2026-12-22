@@ -2010,6 +2010,37 @@ private:
     return true;
   }
 
+  /*! \brief A paired match marks both phases, even when the direct gate is negative. */
+  bool is_live_multioutput( uint32_t index ) const
+  {
+    auto const& data = node_match[index];
+    assert( data.multioutput_match[0] == data.multioutput_match[1] );
+    return data.multioutput_match[0] && ( data.map_refs[0] || data.map_refs[1] );
+  }
+
+  /*! \brief Emit a selected cell at its first live output in topological order. */
+  bool is_first_multioutput( uint32_t index ) const
+  {
+    auto const& info = node_tuple_match[index];
+    assert( info.has_info );
+    return info.lowest_index || !is_live_multioutput( multi_node_match[info.index][0][0].node_index );
+  }
+
+  /*! \brief Charge a paired cell once, when visiting its first live output in reverse order. */
+  double cover_gate_area( uint32_t index, unsigned phase ) const
+  {
+    auto const& data = node_match[index];
+    if ( !data.multioutput_match[phase] )
+      return data.area[phase];
+
+    auto const& info = node_tuple_match[index];
+    if ( info.lowest_index && is_live_multioutput( multi_node_match[info.index][0][1].node_index ) )
+      return 0.0;
+
+    auto const group = data.best_gate[phase]->root->id;
+    return library.get_multioutput_gates()[group].front().area;
+  }
+
   template<bool DO_AREA, bool ELA>
   bool set_mapping_refs_and_req()
   {
@@ -2118,7 +2149,7 @@ private:
               node_match[leaf].map_refs[0]++;
           }
         }
-        area += node_data.area[use_phase];
+        area += cover_gate_area( index, use_phase );
         if ( node_data.same_match && node_data.map_refs[use_phase ^ 1] > 0 )
         {
           if ( iteration < ps.area_flow_rounds )
@@ -2362,7 +2393,7 @@ private:
       /* compute area */
       if ( node_data.map_refs[use_phase] > 0 || ( node_data.same_match && ( node_match[index].map_refs[0] || node_match[index].map_refs[1] ) ) )
       {
-        area += node_data.area[use_phase];
+        area += cover_gate_area( index, use_phase );
         if ( node_data.same_match && node_data.map_refs[use_phase ^ 1] > 0 )
         {
           area += lib_inv_area;
@@ -4239,7 +4270,7 @@ private:
         }
 
         /* count multioutput gates */
-        if ( ps.map_multioutput && node_tuple_match[index].lowest_index && node_data.multioutput_match[phase] )
+        if ( ps.map_multioutput && node_data.multioutput_match[phase] && is_first_multioutput( index ) )
         {
           ++multioutput_count;
         }
@@ -4249,13 +4280,8 @@ private:
       /* add the optional other match if used */
       if ( !node_data.same_match && node_data.map_refs[phase] > 0 )
       {
+        assert( !ps.map_multioutput || !node_data.multioutput_match[phase] );
         create_lut_for_gate( res, old2new, index, phase );
-
-        /* count multioutput gates */
-        if ( ps.map_multioutput && node_tuple_match[index].lowest_index && node_data.multioutput_match[phase] )
-        {
-          ++multioutput_count;
-        }
       }
 
       st.multioutput_gates = multioutput_count;
@@ -4352,7 +4378,7 @@ private:
         {
           assert( node_data.same_match == true );
 
-          if ( node_tuple_match[index].has_info && node_tuple_match[index].lowest_index )
+          if ( is_first_multioutput( index ) )
           {
             ++multioutput_count;
             create_block_for_gate( res, old2new, index, phase, genlib_to_cell );
@@ -4553,51 +4579,38 @@ private:
       ++ctr;
     }
 
-    multi_match_t const& tuple_data = multi_node_match[node_tuple_match[index].index][0];
-    std::vector<uint32_t> outputs;
     std::vector<kitty::dynamic_truth_table> functions;
+    functions.reserve( cell.gates.size() );
+    for ( auto const& g : cell.gates )
+      functions.push_back( g.function );
 
-    /* re-order outputs to match the ones of the cell */
-    for ( gate const& g : cell.gates )
+    auto f = res.create_node( children, functions );
+    res.add_cell( res.get_node( f ), cell.id );
+
+    /* Advance in physical pin order, including unused outputs. */
+    auto const& tuple_data = multi_node_match[node_tuple_match[index].index][0];
+    for ( auto const& g : cell.gates )
     {
-      /* find the correct node */
-      for ( auto j = 0; j < max_multioutput_output_size; ++j )
+      for ( auto const& member : tuple_data )
       {
-        uint32_t node_index = tuple_data[j].node_index;
-        assert( node_match[node_index].same_match );
-        uint8_t node_phase = node_match[node_index].best_gate[0] != nullptr ? 0 : 1;
-        assert( node_match[node_index].multioutput_match[node_phase] );
-
-        gate const* node_gate = node_match[node_index].best_gate[node_phase]->root->root;
-
-        /* wrong output */
-        if ( node_gate->id != g.id )
+        auto const s = member.node_index;
+        if ( !is_live_multioutput( s ) )
           continue;
 
-        outputs.push_back( node_index );
-        functions.push_back( g.function );
-      }
-    }
+        auto const& data = node_match[s];
+        assert( data.same_match );
+        auto const node_phase = data.best_gate[0] != nullptr ? 0 : 1;
+        auto const id = data.best_gate[node_phase]->root->root->id;
+        assert( genlib_to_cell.at( id ) == cell.id );
+        if ( id != g.id )
+          continue;
 
-    assert( outputs.size() == cell.gates.size() );
-
-    /* create the block */
-    auto f = res.create_node( children, functions );
-    res.add_cell( res.get_node( f ), genlib_to_cell.at( local_gate->root->id ) );
-
-    for ( uint32_t s : outputs )
-    {
-      /* add inverted version if used */
-      uint8_t node_phase = node_match[s].best_gate[0] != nullptr ? 0 : 1;
-      assert( node_match[s].same_match );
-
-      /* add the node in the data structure */
-      old2new[s][node_phase] = f;
-
-      if ( node_match[s].map_refs[node_phase ^ 1] > 0 )
-      {
-        old2new[s][node_phase ^ 1] = res.create_not( f );
-        res.add_cell( res.get_node( old2new[s][node_phase ^ 1] ), genlib_to_cell.at( lib_inv_id ) );
+        old2new[s][node_phase] = f;
+        if ( data.map_refs[node_phase ^ 1] > 0 )
+        {
+          old2new[s][node_phase ^ 1] = res.create_not( f );
+          res.add_cell( res.get_node( old2new[s][node_phase ^ 1] ), genlib_to_cell.at( lib_inv_id ) );
+        }
       }
 
       f = res.next_output_pin( f );
